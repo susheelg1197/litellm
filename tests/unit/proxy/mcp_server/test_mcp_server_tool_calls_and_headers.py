@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+import uuid
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Callable, Final, Literal
@@ -12,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from hypothesis import given
+from hypothesis import strategies as st
 from mcp import ReadResourceResult, Resource
 from mcp.server.context import ServerRequestContext
 from mcp.server.models import InitializationOptions
@@ -3809,6 +3813,130 @@ async def test_owner_fingerprint_distinguishes_oauth_callers():
     assert fp_ip_a == fp_ip_a_again
     assert fp_ip_a.startswith("ip:")
     assert "10.0.0.1" not in fp_ip_a
+
+
+def _owner_of(
+    auth: UserAPIKeyAuth,
+    headers: Mapping[str, str],
+    authorization: str | None = None,
+    client_ip: str | None = "10.0.0.1",
+) -> str:
+    """The owner the gateway binds a request with these headers to."""
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.proxy.mcp_server.server import _owner_fingerprint_for
+    from litellm.proxy.mcp_server.subscriptions import SubscriptionAuthorization
+
+    context: Final = OperationContext(
+        _caller=auth,
+        oauth2_headers={"Authorization": authorization} if authorization else None,
+        raw_headers=headers,
+        client_ip=client_ip,
+    )
+
+    async def refresh() -> OperationContext:
+        return context
+
+    return SubscriptionAuthorization(context, refresh, _owner_fingerprint_for).owner
+
+
+@pytest.mark.parametrize(
+    ("auth", "authorization", "kind"),
+    [
+        (UserAPIKeyAuth(api_key=uuid.uuid4().hex), None, "key:"),
+        (UserAPIKeyAuth(user_id="alice"), None, "user:"),
+        (UserAPIKeyAuth(), "Bearer " + uuid.uuid4().hex, "oauth:"),
+    ],
+    ids=("litellm_key", "user_id", "authorization"),
+)
+def test_api_key_header_never_outranks_a_known_caller(
+    auth: UserAPIKeyAuth, authorization: str | None, kind: str
+) -> None:
+    owners: Final = {
+        _owner_of(auth, headers, authorization)
+        for headers in ({}, {"x-api-key": uuid.uuid4().hex}, {"x-api-key": uuid.uuid4().hex})
+    }
+
+    assert len(owners) == 1
+    assert all(owner.startswith(kind) for owner in owners)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"x-api-key": ""}, {"x-api-key": "  ", "ocp-apim-subscription-key": ""}, {"x-trace-id": "one"}],
+    ids=("none", "empty", "blank", "unrelated"),
+)
+def test_callers_without_an_api_key_header_keep_their_owner(headers: dict[str, str]) -> None:
+    assert _owner_of(UserAPIKeyAuth(), headers) == "ip:" + hashlib.sha256(b"10.0.0.1").hexdigest()
+    assert _owner_of(UserAPIKeyAuth(), headers, client_ip=None) == "anonymous"
+
+
+@pytest.mark.parametrize(
+    ("header", "configured"),
+    [("x-litellm-api-key", None), ("x-company-api-key", "X-Company-API-Key")],
+    ids=("default", "configured"),
+)
+def test_litellm_key_header_is_not_an_upstream_api_key(
+    header: str, configured: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "litellm_key_header_name", configured)
+    tokens: Final = tuple(".".join(uuid.uuid4().hex for _ in range(3)) for _ in range(2))
+
+    owners: Final = {_owner_of(UserAPIKeyAuth(), {header: "Bearer " + token}) for token in tokens}
+
+    assert owners == {"ip:" + hashlib.sha256(b"10.0.0.1").hexdigest()}
+
+
+def test_a_custom_auth_caller_keeps_their_owner() -> None:
+    auth: Final = UserAPIKeyAuth().model_copy(update={"authenticated_by_custom_auth": True})
+    tokens: Final = (uuid.uuid4().hex, uuid.uuid4().hex)
+
+    owners: Final = {_owner_of(auth, {"x-api-key": token}) for token in tokens}
+
+    assert owners == {"ip:" + hashlib.sha256(b"10.0.0.1").hexdigest()}
+
+
+_API_KEY_NAMES: Final = st.builds(
+    "{}{}".format,
+    st.sampled_from(["", "x-", "x_", "ocp-apim-", "x-mcp-github-x-"]),
+    st.sampled_from(["api-key", "api_key", "apikey", "subscription-key", "subscription_key"]),
+)
+_API_KEY_HEADERS: Final = st.lists(
+    st.tuples(_API_KEY_NAMES, st.builds("{}{}".format, st.uuids().map(lambda value: value.hex), st.text(max_size=8))),
+    min_size=1,
+    max_size=4,
+    unique_by=lambda pair: pair[0].replace("_", "-"),
+).map(dict)
+_OTHER_HEADERS: Final = st.dictionaries(
+    st.sampled_from(["x-trace-id", "cookie", "x-mcp-github-authorization", "x-api-key-id", "x-token", "host"]),
+    st.text(max_size=12),
+)
+
+
+@given(api_keys=_API_KEY_HEADERS, others=_OTHER_HEADERS, more_others=_OTHER_HEADERS)
+def test_api_key_owner_depends_only_on_the_api_keys(
+    api_keys: dict[str, str], others: dict[str, str], more_others: dict[str, str]
+) -> None:
+    owner: Final = _owner_of(UserAPIKeyAuth(), {**api_keys, **others})
+    reordered: Final = {name.upper(): value for name, value in reversed(api_keys.items())}
+    first: Final = next(iter(api_keys))
+    value: Final = api_keys[first]
+    renamed: Final = {("z-" if name == first else "") + name: held for name, held in api_keys.items()}
+
+    assert owner.startswith("apikey:")
+    assert _owner_of(UserAPIKeyAuth(), {**more_others, **reordered}) == owner
+    assert _owner_of(UserAPIKeyAuth(), {**api_keys, first: value + "x"}) != owner
+    assert _owner_of(UserAPIKeyAuth(), renamed) != owner
+    assert all(held not in owner for held in api_keys.values())
+
+
+def test_api_key_owner_survives_an_ip_change() -> None:
+    headers: Final = {"x-api-key": uuid.uuid4().hex}
+
+    assert _owner_of(UserAPIKeyAuth(), headers, client_ip="10.0.0.1") == _owner_of(
+        UserAPIKeyAuth(), headers, client_ip="10.0.0.2"
+    )
 
 
 @pytest.mark.asyncio

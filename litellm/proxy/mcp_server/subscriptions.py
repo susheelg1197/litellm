@@ -76,7 +76,9 @@ class SubscriptionAuthorization:
         self,
         initial: OperationContext,
         refresh: Callable[[], Awaitable[OperationContext]],
-        fingerprint: Callable[[UserAPIKeyAuth | None, Mapping[str, str] | None, str | None], str],
+        fingerprint: Callable[
+            [UserAPIKeyAuth | None, Mapping[str, str] | None, str | None, Mapping[str, str] | None], str
+        ],
     ) -> None:
         self._refresh = refresh
         self._fingerprint = fingerprint
@@ -84,7 +86,9 @@ class SubscriptionAuthorization:
         self._identity = self._caller(initial)
 
     def _owner(self, context: OperationContext) -> str:
-        return self._fingerprint(context.user_api_key_auth, dict(context.oauth2_headers or {}), context.client_ip)
+        return self._fingerprint(
+            context.user_api_key_auth, dict(context.oauth2_headers or {}), context.client_ip, context.raw_headers
+        )
 
     @staticmethod
     def _caller(context: OperationContext) -> tuple[str | None, str | None, str | None, str | None] | None:

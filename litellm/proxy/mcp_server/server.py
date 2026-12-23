@@ -1511,10 +1511,26 @@ if MCP_AVAILABLE:
                 return header_value.decode() if isinstance(header_value, bytes) else str(header_value)
         return None
 
+    def _upstream_api_keys(raw_headers: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+        """Sorted non-blank API-key headers, leaving out the ones LiteLLM reads its own key from."""
+        from litellm.proxy.litellm_pre_call_utils import configured_proxy_key_header
+
+        litellm_names: Final = (MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY, configured_proxy_key_header())
+        return tuple(
+            sorted(
+                (name.lower().replace("_", "-"), value)
+                for name, value in raw_headers.items()
+                if name.lower() not in litellm_names
+                and name.lower().replace("_", "-").endswith(("api-key", "apikey", "subscription-key"))
+                and value.strip()
+            )
+        )
+
     def _owner_fingerprint_for(
         user_api_key_auth: UserAPIKeyAuth | None,
         oauth2_headers: Mapping[str, str] | None = None,
         client_ip: str | None = None,
+        raw_headers: Mapping[str, str] | None = None,
     ) -> str:
         """
         Stable, non-reversible identifier for the caller used to bind an
@@ -1525,6 +1541,8 @@ if MCP_AVAILABLE:
         the caller's identity is the upstream OAuth bearer; hash it so two
         OAuth callers with different tokens don't both fingerprint to
         ``anonymous`` and end up sharing a session.
+
+        A caller whose only credential is an upstream API-key header is told apart by it, for the same reason.
 
         When no caller-identifying credentials are available at all
         (e.g. proxy running without master key, or an unauthenticated
@@ -1563,6 +1581,11 @@ if MCP_AVAILABLE:
             authz_bytes: Final = _bytes_for_hash(authz)
             if authz_bytes:
                 return f"oauth:{hashlib.sha256(authz_bytes).hexdigest()}"
+        # Custom auth may read a refreshing token from one of these headers, so its caller stays on the IP.
+        custom_auth: Final = user_api_key_auth is not None and user_api_key_auth.authenticated_by_custom_auth
+        api_keys: Final = () if custom_auth else _upstream_api_keys(raw_headers or {})
+        if api_keys:
+            return f"apikey:{hashlib.sha256(json.dumps(api_keys).encode()).hexdigest()}"
         if client_ip and isinstance(client_ip, str):
             return f"ip:{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()}"
         return "anonymous"
@@ -2838,7 +2861,7 @@ if MCP_AVAILABLE:
             # stale DELETE.
             if session_id:
                 expected_owner: Final = _stateful_session_owners.get(session_id)
-                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
+                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers)
                 if expected_owner is not None and expected_owner != request_owner:
                     verbose_logger.warning(
                         "Rejecting MCP request: session '%s' owner mismatch.",
@@ -2913,7 +2936,7 @@ if MCP_AVAILABLE:
             # session. Cap how many a single caller can hold so an authenticated
             # client cannot spam `initialize` and exhaust memory.
             if is_initialize and not session_id:
-                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
+                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers)
                 if not await _enforce_stateful_session_cap_for_owner(request_owner):
                     verbose_logger.warning(
                         "Rejecting MCP initialize: caller already holds the maximum number of active stateful sessions."
@@ -3026,7 +3049,7 @@ if MCP_AVAILABLE:
                     local_send = _wrap_send_with_stateful_session_auth_context(
                         local_send,
                         auth_user,
-                        _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
+                        _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers),
                         _track_initialized_stateful_session,
                         client_info=_extract_initialize_client_info(body),
                     )
@@ -3214,7 +3237,7 @@ if MCP_AVAILABLE:
                 client_ip=_sse_client_ip,
             )
 
-            owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _sse_client_ip)
+            owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _sse_client_ip, raw_headers)
             transport_scope: Final[Scope] = {
                 **scope,
                 "user": AuthenticatedUser(AccessToken(token=owner, client_id=owner, scopes=[])),
